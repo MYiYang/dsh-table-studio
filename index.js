@@ -157,16 +157,28 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * 这道请求是不是 DSH 页面自己发的（同源 + 凭据）。
+   * 这道请求是否已经通过宿主准入。
+   *
+   * 新版 WebServer 在 handler 末尾传入已认证的 Peer；旧版没有这个参数，
+   * 依次回退到 requestRejection / admit，避免升级后全部 API 被误拒。
    * @param {import('node:http').IncomingMessage} req - 请求。
+   * @param {unknown} [peer] - WebServer 已准入的 Peer。
    * @returns {boolean} 放行为 true。
    */
-  function admits(req) {
+  function admits(req, peer) {
+    if (peer !== undefined) return true
     try {
-      return ctx.connection.requestRejection(req) === undefined
+      const connection = ctx.connection
+      if (typeof connection?.requestRejection === 'function') {
+        return connection.requestRejection(req) === undefined
+      }
+      if (typeof connection?.admit === 'function') {
+        return 'peer' in connection.admit(req)
+      }
     } catch {
       return false
     }
+    return false
   }
 
   // ── 会话与文档 ────────────────────────────────────────────────────────────
@@ -300,6 +312,7 @@ export function apply(ctx, config = {}) {
     mount({
       kind: 'exact',
       path: `${PREFIX}/assets/${name}`,
+      auth: 'anonymous',
       resource: async (request) => {
         const method = request?.method ?? 'GET'
         if (method !== 'GET' && method !== 'HEAD') {
@@ -332,6 +345,7 @@ export function apply(ctx, config = {}) {
   mount({
     kind: 'exact',
     path: `${PREFIX}/editor`,
+    auth: 'anonymous',
     handler: (req, res) => {
       // 这一页只是外壳：脚本与样式全是同源静态资源，读不到任何数据（数据接口
       // 仍逐条过 admits）。所以这里不设凭据门——少一道门就少一种「画布一片
@@ -357,8 +371,9 @@ export function apply(ctx, config = {}) {
   mount({
     kind: 'prefix',
     path: API,
-    handler: async (req, res) => {
-      if (!admits(req)) {
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (!admits(req, peer)) {
         writeJson(res, 403, { ok: false, code: 'forbidden' })
         return
       }

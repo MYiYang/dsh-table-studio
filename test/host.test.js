@@ -54,7 +54,7 @@ function makeCtx() {
         }
       },
     },
-    connection: { requestRejection: () => undefined },
+    connection: { admit: () => ({ peer: { id: 'test-peer' } }) },
     inject(names, callback) {
       if (names.includes('systemPrompt')) {
         callback({
@@ -124,6 +124,20 @@ function routeOf(kind, path) {
   const found = routes.find((route) => route.kind === kind && route.path === path)
   assert.ok(found, `没找到路由 ${kind} ${path}`)
   return found
+}
+
+/** 用指定 connection 契约跑一次 API /health。 */
+async function healthWith(connection, peer) {
+  const route = routeOf('prefix', '/dsh-table-studio/api')
+  const { res, state } = makeRes()
+  const original = ctx.connection
+  ctx.connection = connection
+  try {
+    await route.handler({ method: 'GET', url: '/dsh-table-studio/api/health' }, res, peer)
+  } finally {
+    ctx.connection = original
+  }
+  return state
 }
 
 /** 假执行上下文。 */
@@ -280,6 +294,7 @@ await test('table_open 找不到 id 给 not-found', async () => {
 
 await test('静态资源路由发出 jspreadsheet.js', async () => {
   const route = routeOf('exact', '/dsh-table-studio/assets/jspreadsheet.js')
+  assert.equal(route.auth, 'anonymous')
   const response = await route.resource({ method: 'GET' })
   assert.equal(response.status, 200)
   assert.match(response.headers.get('content-type'), /javascript/)
@@ -302,6 +317,7 @@ await test('未打包的资源 404', async () => {
 
 await test('编辑器页是静态外壳，不吃凭据门', async () => {
   const route = routeOf('exact', '/dsh-table-studio/editor')
+  assert.equal(route.auth, 'anonymous')
   const original = ctx.connection.requestRejection
   ctx.connection.requestRejection = () => 403
   const { res, state } = makeRes()
@@ -327,6 +343,7 @@ await test('编辑器页带 CSP', async () => {
 
 await test('API /health 正常', async () => {
   const route = routeOf('prefix', '/dsh-table-studio/api')
+  assert.equal(route.auth, 'required')
   const { res, state } = makeRes()
   await route.handler({ method: 'GET', url: '/dsh-table-studio/api/health' }, res)
   assert.equal(state.status, 200)
@@ -347,6 +364,43 @@ await test('API 403 当连接不认这道请求', async () => {
   } finally {
     ctx.connection.requestRejection = original
   }
+  assert.equal(state.status, 403)
+  assert.equal(JSON.parse(state.body).code, 'forbidden')
+})
+
+await test('API 兼容新版 admit：成功时放行', async () => {
+  const state = await healthWith({ admit: () => ({ peer: { id: 'new-peer' } }) })
+  assert.equal(state.status, 200)
+  assert.equal(JSON.parse(state.body).ok, true)
+})
+
+await test('API 兼容旧版 requestRejection：成功时放行', async () => {
+  const state = await healthWith({ requestRejection: () => undefined })
+  assert.equal(state.status, 200)
+  assert.equal(JSON.parse(state.body).ok, true)
+})
+
+await test('API 收到 WebServer 已准入 Peer 时不再二次认证', async () => {
+  const state = await healthWith({
+    admit() { throw new Error('已准入请求不应再次调用 admit') },
+  }, { id: 'admitted-peer' })
+  assert.equal(state.status, 200)
+})
+
+await test('API 403 当新版 admit 拒绝请求', async () => {
+  const state = await healthWith({ admit: () => ({ rejection: 403 }) })
+  assert.equal(state.status, 403)
+  assert.equal(JSON.parse(state.body).code, 'forbidden')
+})
+
+await test('API 403 当新版 admit 抛异常', async () => {
+  const state = await healthWith({ admit() { throw new Error('boom') } })
+  assert.equal(state.status, 403)
+  assert.equal(JSON.parse(state.body).code, 'forbidden')
+})
+
+await test('API 403 当连接没有任何准入方法', async () => {
+  const state = await healthWith({})
   assert.equal(state.status, 403)
   assert.equal(JSON.parse(state.body).code, 'forbidden')
 })
